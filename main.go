@@ -1,6 +1,8 @@
 // ULTIMATE UNIVERSAL HYBRID PROXY — native Go port (stdlib only).
-// Ports the Bun/Node.js index.js: HTTP(S) forward proxy with bypass engine,
-// CONNECT tunneling, SOCKS5 server, and WebSocket tunneling.
+// HTTP(S) forward proxy with bypass engine, CONNECT tunneling, SOCKS5
+// server, and WebSocket tunneling. Tuned for high concurrency:
+// shared connection pooling, global concurrency limit, TCP keepalive,
+// panic guards, and graceful shutdown.
 package main
 
 import (
@@ -10,68 +12,140 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
-const configHTTPPort = 11560
-const configSocksPort = 1080
-const configHost = "0.0.0.0"
+type Config struct {
+	HTTPPort    int
+	SocksPort   int
+	Host        string
+	MaxConns    int           // max concurrent tunneled/proxied connections
+	DialTimeout time.Duration // outbound connect timeout
+	ReqTimeout  time.Duration // upstream request timeout
+	IdleTimeout time.Duration // idle pooled-connection timeout
+}
+
+func envInt(name string, def int) int {
+	if v := os.Getenv(name); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
+
+func envDur(name string, def time.Duration) time.Duration {
+	if v := os.Getenv(name); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return def
+}
+
+func loadConfig() Config {
+	host := os.Getenv("PROXY_HOST")
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	return Config{
+		HTTPPort:    envInt("PROXY_HTTP_PORT", 11560),
+		SocksPort:   envInt("PROXY_SOCKS_PORT", 1080),
+		Host:        host,
+		MaxConns:    envInt("PROXY_MAX_CONNS", 8192),
+		DialTimeout: envDur("PROXY_DIAL_TIMEOUT", 10*time.Second),
+		ReqTimeout:  envDur("PROXY_REQ_TIMEOUT", 15*time.Second),
+		IdleTimeout: envDur("PROXY_IDLE_TIMEOUT", 90*time.Second),
+	}
+}
 
 func main() {
 	log.SetFlags(log.LstdFlags)
+	cfg := loadConfig()
 
 	engine := newBypassEngine()
-	proxy := &httpProxy{engine: engine}
+	transport := newSharedTransport(cfg)
+	limiter := newConnLimiter(cfg.MaxConns)
+	proxy := &httpProxy{engine: engine, transport: transport, limiter: limiter, cfg: cfg}
 
 	// Plain handler (not ServeMux): mux canonicalizes CONNECT's authority-form
 	// URI (host:port) as a path and returns 404 before we can tunnel.
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[SAFE] http handler panic survived: %v", rec)
+			}
+		}()
 		switch {
 		case r.Method == http.MethodConnect:
-			handleHTTPSTunnel(w, r)
+			handleHTTPSTunnel(w, r, limiter, cfg)
 		case strings.HasPrefix(r.URL.Path, "/ws://") || strings.HasPrefix(r.URL.Path, "/wss://"):
 			tURL := strings.TrimPrefix(r.URL.Path, "/") + r.URL.RawQuery
-			handleWebSocketTunnel(w, r, tURL)
+			handleWebSocketTunnel(w, r, tURL, limiter, cfg)
 		case r.URL.IsAbs():
 			proxy.handle(w, r, r.URL.String(), 0)
 		default:
-			fmt.Fprintf(w, "🛡️ ULTIMATE PROXY (GO)\nHTTP/S: %d\nSOCKS5: %d\nBypass: Active\n", configHTTPPort, configSocksPort)
+			fmt.Fprintf(w, "🛡️ ULTIMATE PROXY (GO)\nHTTP/S: %d\nSOCKS5: %d\nBypass: Active\nConns: up to %d\n", cfg.HTTPPort, cfg.SocksPort, cfg.MaxConns)
 		}
 	})
 
-	httpServer := &http.Server{Addr: fmt.Sprintf("%s:%d", configHost, configHTTPPort), Handler: handler}
-	// Anti-crash equivalent: never let the servers die on panics inside handlers.
-	httpServer.ReadHeaderTimeout = 30 * time.Second
+	httpServer := &http.Server{
+		Addr:              fmt.Sprintf("%s:%d", cfg.Host, cfg.HTTPPort),
+		Handler:           handler,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:        cfg.IdleTimeout,
+		MaxHeaderBytes:    1 << 16,
+		ErrorLog:          log.New(os.Stderr, "[HTTP] ", log.LstdFlags),
+	}
 
+	ln, err := net.Listen("tcp", httpServer.Addr)
+	if err != nil {
+		log.Fatalf("[SAFE] http listen: %v", err)
+	}
 	go func() {
-		log.Printf("[GO] HTTP Proxy on %d", configHTTPPort)
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("[SAFE] http server: %v", err)
 		}
 	}()
+	log.Printf("[GO] HTTP Proxy on %d", cfg.HTTPPort)
 
-	socksAddr := fmt.Sprintf("%s:%d", configHost, configSocksPort)
+	socksAddr := fmt.Sprintf("%s:%d", cfg.Host, cfg.SocksPort)
 	socksListener, err := net.Listen("tcp", socksAddr)
 	if err != nil {
 		log.Fatalf("[SAFE] socks listen: %v", err)
 	}
+	socksDone := make(chan struct{})
 	go func() {
-		log.Printf("[GO] SOCKS5 on %d", configSocksPort)
+		defer close(socksDone)
+		log.Printf("[GO] SOCKS5 on %d", cfg.SocksPort)
 		for {
 			conn, err := socksListener.Accept()
 			if err != nil {
+				// Accept failing usually means we're shutting down.
 				log.Printf("[SAFE] socks accept: %v", err)
+				return
+			}
+			if !limiter.acquire() {
+				conn.Close() // shed load instead of falling over
 				continue
 			}
-			go handleSocks5Conn(conn)
+			go func(c net.Conn) {
+				defer limiter.release()
+				handleSocks5Conn(c, cfg)
+			}(conn)
 		}
 	}()
 
@@ -83,9 +157,80 @@ func main() {
 ║ HTTP/S   : http://%s:%d               ║
 ║ SOCKS5   : socks5://%s:%d             ║
 ║ Features : CF Bypass, Auto-Retry, Anti-Crash  ║
-╚═══════════════════════════════════════════════╝`, configHost, configHTTPPort, configHost, configSocksPort)
+║ Stability: pooling, keepalive, load limit     ║
+╚═══════════════════════════════════════════════╝`, cfg.Host, cfg.HTTPPort, cfg.Host, cfg.SocksPort)
 
-	select {} // block forever; servers run in goroutines
+	// Graceful shutdown on SIGINT/SIGTERM.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	<-sigCh
+	log.Println("[GO] Shutting down gracefully...")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	httpServer.Shutdown(ctx)
+	socksListener.Close()
+	select {
+	case <-socksDone:
+	case <-ctx.Done():
+	}
+	log.Println("[GO] Bye.")
+}
+
+// ============================================================
+// Connection limiter: bounded concurrency so heavy traffic sheds
+// load with a clean error instead of exhausting fds/memory.
+// ============================================================
+
+type connLimiter struct {
+	sem chan struct{}
+}
+
+func newConnLimiter(max int) *connLimiter {
+	if max < 1 {
+		max = 1
+	}
+	return &connLimiter{sem: make(chan struct{}, max)}
+}
+
+func (l *connLimiter) acquire() bool {
+	select {
+	case l.sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *connLimiter) release() {
+	select {
+	case <-l.sem:
+	default:
+	}
+}
+
+// ============================================================
+// Shared transport: one pooled client for all upstream requests,
+// so keep-alive connections are reused across proxied requests
+// instead of dialing fresh per request (huge win under load).
+// ============================================================
+
+func newSharedTransport(cfg Config) *http.Transport {
+	return &http.Transport{
+		Proxy: nil, // direct egress
+		DialContext: (&net.Dialer{
+			Timeout:   cfg.DialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          1024,
+		MaxIdleConnsPerHost:   128,
+		IdleConnTimeout:       cfg.IdleTimeout,
+		TLSHandshakeTimeout:   cfg.DialTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: cfg.ReqTimeout,
+		ReadBufferSize:        32 * 1024,
+		WriteBufferSize:       32 * 1024,
+	}
 }
 
 // ============================================================
@@ -111,7 +256,13 @@ var fingerprints = []fingerprint{
 type bypassEngine struct {
 	mu          sync.Mutex
 	cookieCache map[string]string
+	inflight    map[string]*preflightCall // singleflight per hostname
 	sessionSeed string
+}
+
+type preflightCall struct {
+	done chan struct{}
+	val  string
 }
 
 func newBypassEngine() *bypassEngine {
@@ -119,6 +270,7 @@ func newBypassEngine() *bypassEngine {
 	_, _ = rand.Read(seed)
 	e := &bypassEngine{
 		cookieCache: make(map[string]string),
+		inflight:    make(map[string]*preflightCall),
 		sessionSeed: hex.EncodeToString(seed),
 	}
 	go func() {
@@ -143,20 +295,43 @@ func (e *bypassEngine) flushCookies(host string) {
 	e.mu.Unlock()
 }
 
-func (e *bypassEngine) preflightCookies(target *url.URL) string {
+// preflightCookies is singleflighted per hostname so a burst of requests
+// to the same site triggers one preflight, not N thundering-herd dials.
+func (e *bypassEngine) preflightCookies(target *url.URL, transport *http.Transport, cfg Config) string {
 	host := target.Hostname()
+
 	e.mu.Lock()
 	if c, ok := e.cookieCache[host]; ok {
 		e.mu.Unlock()
 		return c
 	}
+	if call, ok := e.inflight[host]; ok {
+		// Another goroutine is already preflighting: wait for it.
+		e.mu.Unlock()
+		<-call.done
+		return call.val
+	}
+	call := &preflightCall{done: make(chan struct{})}
+	e.inflight[host] = call
 	e.mu.Unlock()
 
-	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
+	defer func() {
+		close(call.done)
+		e.mu.Lock()
+		delete(e.inflight, host)
+		e.mu.Unlock()
+	}()
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   cfg.ReqTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	req, err := http.NewRequest(http.MethodGet, target.String(), nil)
 	if err != nil {
+		call.val = ""
 		return ""
 	}
 	fp := pickFingerprint()
@@ -171,6 +346,7 @@ func (e *bypassEngine) preflightCookies(target *url.URL) string {
 
 	resp, err := client.Do(req)
 	if err != nil {
+		call.val = ""
 		return ""
 	}
 	defer resp.Body.Close()
@@ -184,6 +360,7 @@ func (e *bypassEngine) preflightCookies(target *url.URL) string {
 	e.mu.Lock()
 	e.cookieCache[host] = cookieStr
 	e.mu.Unlock()
+	call.val = cookieStr
 	return cookieStr
 }
 
@@ -193,7 +370,7 @@ func pickFingerprint() fingerprint {
 	return fingerprints[int(b[0])%len(fingerprints)]
 }
 
-func (e *bypassEngine) craftBypassHeaders(targetStr string, original http.Header) http.Header {
+func (e *bypassEngine) craftBypassHeaders(targetStr string, original http.Header, transport *http.Transport, cfg Config) http.Header {
 	if strings.Contains(targetStr, "api.telegram.org") || strings.Contains(targetStr, "t.me") {
 		h := http.Header{}
 		ua := original.Get("User-Agent")
@@ -210,7 +387,7 @@ func (e *bypassEngine) craftBypassHeaders(targetStr string, original http.Header
 		return http.Header{}
 	}
 	fp := pickFingerprint()
-	cookies := e.preflightCookies(target)
+	cookies := e.preflightCookies(target, transport, cfg)
 
 	h := http.Header{}
 	h.Set("User-Agent", fp.ua)
@@ -261,23 +438,20 @@ func isChallengeResponse(status int, body []byte) bool {
 // ============================================================
 
 type httpProxy struct {
-	engine *bypassEngine
-}
-
-func (p *httpProxy) client() *http.Client {
-	return &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return http.ErrUseLastResponse
-			}
-			return nil
-		},
-	}
+	engine   *bypassEngine
+	transport *http.Transport
+	limiter  *connLimiter
+	cfg      Config
 }
 
 func (p *httpProxy) handle(w http.ResponseWriter, r *http.Request, targetStr string, retry int) {
-	headers := p.engine.craftBypassHeaders(targetStr, r.Header)
+	if !p.limiter.acquire() {
+		http.Error(w, "Proxy Overloaded", http.StatusTooManyRequests)
+		return
+	}
+	defer p.limiter.release()
+
+	headers := p.engine.craftBypassHeaders(targetStr, r.Header, p.transport, p.cfg)
 
 	var body io.Reader
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Body != nil {
@@ -290,11 +464,20 @@ func (p *httpProxy) handle(w http.ResponseWriter, r *http.Request, targetStr str
 	}
 	req.Header = headers
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), p.cfg.ReqTimeout)
 	defer cancel()
 	req = req.WithContext(ctx)
 
-	resp, err := p.client().Do(req)
+	client := &http.Client{
+		Transport: p.transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		http.Error(w, "Proxy Timeout", http.StatusGatewayTimeout)
 		return
@@ -337,17 +520,32 @@ func (p *httpProxy) handle(w http.ResponseWriter, r *http.Request, targetStr str
 // Low-level utilities
 // ============================================================
 
-func tcpConnect(ctx context.Context, host string, port string) (net.Conn, error) {
-	d := net.Dialer{}
+func tcpConnect(ctx context.Context, host, port string) (net.Conn, error) {
+	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	return d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
 }
 
+// bridge pipes two raw conns with buffered copies. When either side
+// finishes (EOF or error) both are closed so nothing leaks.
 func bridge(client, upstream net.Conn) {
 	defer client.Close()
 	defer upstream.Close()
 	done := make(chan struct{}, 2)
-	go func() { io.Copy(upstream, client); done <- struct{}{} }()
-	go func() { io.Copy(client, upstream); done <- struct{}{} }()
+	go func() {
+		io.Copy(upstream, client)
+		// Half-close: tell upstream the client is done writing.
+		if tc, ok := upstream.(*net.TCPConn); ok {
+			tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		io.Copy(client, upstream)
+		if tc, ok := client.(*net.TCPConn); ok {
+			tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
 	<-done
 }
 
@@ -355,7 +553,13 @@ func bridge(client, upstream net.Conn) {
 // CONNECT tunnel (HTTPS)
 // ============================================================
 
-func handleHTTPSTunnel(w http.ResponseWriter, r *http.Request) {
+func handleHTTPSTunnel(w http.ResponseWriter, r *http.Request, limiter *connLimiter, cfg Config) {
+	if !limiter.acquire() {
+		http.Error(w, "Proxy Overloaded", http.StatusTooManyRequests)
+		return
+	}
+	defer limiter.release()
+
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "Hijacking unsupported", http.StatusInternalServerError)
@@ -366,12 +570,16 @@ func handleHTTPSTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer clientConn.Close()
+	if tc, ok := clientConn.(*net.TCPConn); ok {
+		tc.SetKeepAlive(true)
+		tc.SetKeepAlivePeriod(30 * time.Second)
+	}
 
 	host, port, _ := net.SplitHostPort(r.Host)
 	if port == "" {
 		port = "443"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.DialTimeout)
 	upstream, err := tcpConnect(ctx, host, port)
 	cancel()
 	if err != nil {
@@ -393,7 +601,7 @@ func handleHTTPSTunnel(w http.ResponseWriter, r *http.Request) {
 // SOCKS5 state machine
 // ============================================================
 
-func handleSocks5Conn(socket net.Conn) {
+func handleSocks5Conn(socket net.Conn, cfg Config) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			log.Printf("[SAFE] socks panic survived: %v", rec)
@@ -401,7 +609,15 @@ func handleSocks5Conn(socket net.Conn) {
 	}()
 	defer socket.Close()
 
-	// --- VERSION handshake: expect 05 xx 00 (we accept any methods list, reply NO AUTH).
+	if tc, ok := socket.(*net.TCPConn); ok {
+		tc.SetKeepAlive(true)
+		tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+
+	// Handshake deadline: a stalled client must not hold a slot forever.
+	_ = socket.SetDeadline(time.Now().Add(cfg.ReqTimeout))
+
+	// --- VERSION handshake: expect 05 xx (methods), reply NO AUTH.
 	header := make([]byte, 3)
 	if _, err := io.ReadFull(socket, header); err != nil {
 		return
@@ -454,7 +670,7 @@ func handleSocks5Conn(socket net.Conn) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.DialTimeout)
 	upstream, err := tcpConnect(ctx, host, fmt.Sprintf("%d", port))
 	cancel()
 	if err != nil {
@@ -464,6 +680,8 @@ func handleSocks5Conn(socket net.Conn) {
 	defer upstream.Close()
 
 	socket.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	// Clear the handshake deadline: the tunnel itself is long-lived.
+	_ = socket.SetDeadline(time.Time{})
 	bridge(socket, upstream)
 }
 
@@ -474,7 +692,13 @@ func handleSocks5Conn(socket net.Conn) {
 // handleWebSocketTunnel implements the original's /ws://host/path feature
 // (open an upstream WebSocket and pipe frames), using a minimal RFC 6455
 // client + server handshake with raw frame piping — stdlib only.
-func handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, targetStr string) {
+func handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, targetStr string, limiter *connLimiter, cfg Config) {
+	if !limiter.acquire() {
+		http.Error(w, "Proxy Overloaded", http.StatusTooManyRequests)
+		return
+	}
+	defer limiter.release()
+
 	if !strings.Contains(targetStr, "://") {
 		http.Error(w, "Invalid Target", http.StatusBadGateway)
 		return
@@ -501,10 +725,14 @@ func handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, targetStr str
 	key := base64.StdEncoding.EncodeToString(keyBytes)
 
 	dialAddr := net.JoinHostPort(target.Hostname(), port)
-	upstream, err := net.DialTimeout("tcp", dialAddr, 10*time.Second)
+	upstream, err := net.DialTimeout("tcp", dialAddr, cfg.DialTimeout)
 	if err != nil {
 		http.Error(w, "Upstream WS Error", http.StatusBadGateway)
 		return
+	}
+	if tc, ok := upstream.(*net.TCPConn); ok {
+		tc.SetKeepAlive(true)
+		tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 
 	path := target.RequestURI()
@@ -516,17 +744,18 @@ func handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, targetStr str
 		return
 	}
 
-	// Read upstream 101 response headers.
-	br := make([]byte, 1)
+	// Read upstream 101 response headers (buffered, with deadline).
+	_ = upstream.SetDeadline(time.Now().Add(cfg.ReqTimeout))
 	var hdr []byte
+	chunk := make([]byte, 512)
 	for len(hdr) < 8192 {
-		n, err := upstream.Read(br)
-		if err != nil || n == 0 {
+		n, rerr := upstream.Read(chunk)
+		if rerr != nil || n == 0 {
 			upstream.Close()
 			http.Error(w, "Upstream WS Error", http.StatusBadGateway)
 			return
 		}
-		hdr = append(hdr, br...)
+		hdr = append(hdr, chunk[:n]...)
 		if len(hdr) >= 4 && strings.HasSuffix(string(hdr), "\r\n\r\n") {
 			break
 		}
@@ -553,6 +782,12 @@ func handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, targetStr str
 	defer upstream.Close()
 
 	fmt.Fprintf(clientConn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", wsAccept(key))
+
+	// Clear deadlines: the tunnel is long-lived.
+	_ = upstream.SetDeadline(time.Time{})
+	if tc, ok := clientConn.(*net.TCPConn); ok {
+		tc.SetDeadline(time.Time{})
+	}
 
 	// Pipe raw frames both ways.
 	bridge(clientConn, upstream)
