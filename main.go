@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -21,15 +22,21 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 // cookieTTL: how long a cached cookie jar is considered fresh. Preflight
 // refresh happens in the background so requests are never blocked by it.
+// soReusePort is SO_REUSEPORT on Linux (golang.org/x/sys not available:
+// stdlib only). 0xf on amd64/arm64/arm/x86 Linux.
+const soReusePort = 0xf
+
 const cookieTTL = 60 * time.Second
 
 type Config struct {
@@ -37,6 +44,7 @@ type Config struct {
 	SocksPort   int
 	Host        string
 	MaxConns    int           // max concurrent tunneled/proxied connections
+	Workers     int           // accept loops (SO_REUSEPORT) for scaling
 	DialTimeout time.Duration // outbound connect timeout
 	ReqTimeout  time.Duration // upstream request timeout
 	IdleTimeout time.Duration // idle pooled-connection timeout
@@ -65,15 +73,52 @@ func loadConfig() Config {
 	if host == "" {
 		host = "0.0.0.0"
 	}
-	return Config{
+	cfg := Config{
 		HTTPPort:    envInt("PROXY_HTTP_PORT", 11560),
 		SocksPort:   envInt("PROXY_SOCKS_PORT", 1080),
 		Host:        host,
 		MaxConns:    envInt("PROXY_MAX_CONNS", 8192),
+		Workers:     envInt("PROXY_WORKERS", 0), // 0 = GOMAXPROCS
 		DialTimeout: envDur("PROXY_DIAL_TIMEOUT", 10*time.Second),
 		ReqTimeout:  envDur("PROXY_REQ_TIMEOUT", 15*time.Second),
 		IdleTimeout: envDur("PROXY_IDLE_TIMEOUT", 90*time.Second),
 	}
+	if cfg.Workers <= 0 {
+		cfg.Workers = runtime.GOMAXPROCS(0)
+	}
+	if cfg.Workers > 64 {
+		cfg.Workers = 64
+	}
+	return cfg
+}
+
+// ============================================================
+// Lightweight stats (atomics, no locks) exposed on /metrics
+// ============================================================
+
+type metrics struct {
+	httpReq  atomic.Uint64
+	httpBad  atomic.Uint64
+	tunnels  atomic.Uint64
+	socksReq atomic.Uint64
+	bytesUp  atomic.Uint64 // bytes forwarded upstream (bodies)
+	bytesDn  atomic.Uint64 // bytes delivered to clients
+	errors   atomic.Uint64
+}
+
+var stats = &metrics{}
+
+func (s *metrics) snapshot() string {
+	return fmt.Sprintf("# proxy stats\n"+
+		"proxy_http_requests %d\n"+
+		"proxy_http_bad %d\n"+
+		"proxy_tunnels %d\n"+
+		"proxy_socks_requests %d\n"+
+		"proxy_bytes_upstream %d\n"+
+		"proxy_bytes_client %d\n"+
+		"proxy_errors %d\n",
+		s.httpReq.Load(), s.httpBad.Load(), s.tunnels.Load(), s.socksReq.Load(),
+		s.bytesUp.Load(), s.bytesDn.Load(), s.errors.Load())
 }
 
 func main() {
@@ -91,66 +136,87 @@ func main() {
 		defer func() {
 			if rec := recover(); rec != nil {
 				log.Printf("[SAFE] http handler panic survived: %v", rec)
+				stats.errors.Add(1)
 			}
 		}()
+		if r.URL.Path == "/metrics" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			fmt.Fprint(w, stats.snapshot())
+			return
+		}
+		stats.httpReq.Add(1)
+		sw := &statsResponseWriter{ResponseWriter: w}
+		defer func() { stats.bytesDn.Add(sw.bytes.Load()) }()
 		switch {
 		case r.Method == http.MethodConnect:
-			handleHTTPSTunnel(w, r, limiter, cfg)
+			handleHTTPSTunnel(sw, r, limiter, cfg)
 		case strings.HasPrefix(r.URL.Path, "/ws://") || strings.HasPrefix(r.URL.Path, "/wss://"):
 			tURL := strings.TrimPrefix(r.URL.Path, "/") + r.URL.RawQuery
-			handleWebSocketTunnel(w, r, tURL, limiter, cfg)
+			handleWebSocketTunnel(sw, r, tURL, limiter, cfg)
 		case r.URL.IsAbs():
-			proxy.handle(w, r, r.URL.String(), 0)
+			proxy.handle(sw, r, r.URL.String(), 0)
 		default:
-			fmt.Fprintf(w, "🛡️ ULTIMATE PROXY (GO)\nHTTP/S: %d\nSOCKS5: %d\nBypass: Active\nConns: up to %d\n", cfg.HTTPPort, cfg.SocksPort, cfg.MaxConns)
+			fmt.Fprintf(w, "🛡️ ULTIMATE PROXY (GO)\nHTTP/S: %d\nSOCKS5: %d\nBypass: Active\nConns: up to %d\nWorkers: %d\n", cfg.HTTPPort, cfg.SocksPort, cfg.MaxConns, cfg.Workers)
 		}
 	})
 
 	httpServer := &http.Server{
-		Addr:              fmt.Sprintf("%s:%d", cfg.Host, cfg.HTTPPort),
 		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:        cfg.IdleTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
 		MaxHeaderBytes:    1 << 16,
 		ErrorLog:          log.New(os.Stderr, "[HTTP] ", log.LstdFlags),
 	}
 
-	ln, err := net.Listen("tcp", httpServer.Addr)
+	// SO_REUSEPORT: one listener per worker, each with its own accept loop,
+	// spreading connection setup (and accept syscall load) across cores.
+	httpLn, err := listenMulti("tcp", fmt.Sprintf("%s:%d", cfg.Host, cfg.HTTPPort), cfg.Workers)
 	if err != nil {
 		log.Fatalf("[SAFE] http listen: %v", err)
 	}
-	go func() {
-		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("[SAFE] http server: %v", err)
-		}
-	}()
-	log.Printf("[GO] HTTP Proxy on %d", cfg.HTTPPort)
+	httpServers := make([]*http.Server, len(httpLn))
+	for i, ln := range httpLn {
+		httpServers[i] = httpServer
+		go func(l net.Listener, srv *http.Server) {
+			if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("[SAFE] http serve: %v", err)
+			}
+		}(ln, httpServer)
+	}
+	log.Printf("[GO] HTTP Proxy on %d (%d workers, SO_REUSEPORT=%v)", cfg.HTTPPort, len(httpLn), len(httpLn) > 1)
 
 	socksAddr := fmt.Sprintf("%s:%d", cfg.Host, cfg.SocksPort)
-	socksListener, err := net.Listen("tcp", socksAddr)
+	socksLn, err := listenMulti("tcp", socksAddr, cfg.Workers)
 	if err != nil {
 		log.Fatalf("[SAFE] socks listen: %v", err)
 	}
 	socksDone := make(chan struct{})
 	go func() {
 		defer close(socksDone)
-		log.Printf("[GO] SOCKS5 on %d", cfg.SocksPort)
-		for {
-			conn, err := socksListener.Accept()
-			if err != nil {
-				// Accept failing usually means we're shutting down.
-				log.Printf("[SAFE] socks accept: %v", err)
-				return
-			}
-			if !limiter.acquire() {
-				conn.Close() // shed load instead of falling over
-				continue
-			}
-			go func(c net.Conn) {
-				defer limiter.release()
-				handleSocks5Conn(c, cfg)
-			}(conn)
+		log.Printf("[GO] SOCKS5 on %d (%d workers)", cfg.SocksPort, len(socksLn))
+		var wg sync.WaitGroup
+		for _, ln := range socksLn {
+			wg.Add(1)
+			go func(l net.Listener) {
+				defer wg.Done()
+				for {
+					conn, err := l.Accept()
+					if err != nil {
+						// Accept failing usually means we're shutting down.
+						return
+					}
+					if !limiter.acquire() {
+						conn.Close() // shed load instead of falling over
+						continue
+					}
+					go func(c net.Conn) {
+						defer limiter.release()
+						handleSocks5Conn(c, cfg)
+					}(conn)
+				}
+			}(ln)
 		}
+		wg.Wait()
 	}()
 
 	log.Printf(`
@@ -172,7 +238,9 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	httpServer.Shutdown(ctx)
-	socksListener.Close()
+	for _, ln := range socksLn {
+		ln.Close()
+	}
 	select {
 	case <-socksDone:
 	case <-ctx.Done():
@@ -212,6 +280,123 @@ func (l *connLimiter) release() {
 	}
 }
 
+// listenMulti opens `workers` TCP listeners on addr, ideally with
+// SO_REUSEPORT so the kernel load-balances accepts across them. Falls
+// back to a single plain listener if the platform doesn't support it.
+func listenMulti(network, addr string, workers int) ([]net.Listener, error) {
+	workers = maxInt(workers, 1)
+	if workers == 1 || !supportsReusePort() {
+		ln, err := net.Listen(network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return []net.Listener{ln}, nil
+	}
+	lns := make([]net.Listener, 0, workers)
+	lc := net.ListenConfig{Control: reuseportControl}
+	for i := 0; i < workers; i++ {
+		ln, err := lc.Listen(context.Background(), network, addr)
+		if err != nil {
+			// Clean up already-open listeners and fall back.
+			for _, l := range lns {
+				l.Close()
+			}
+			l2, err2 := net.Listen(network, addr)
+			if err2 != nil {
+				return nil, err
+			}
+			return []net.Listener{l2}, nil
+		}
+		lns = append(lns, ln)
+	}
+	return lns, nil
+}
+
+func supportsReusePort() bool {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return false
+	}
+	defer l.Close()
+	tl, ok := l.(*net.TCPListener)
+	if !ok {
+		return false
+	}
+	rc, err := tl.SyscallConn()
+	if err != nil {
+		return false
+	}
+	okSupport := false
+	_ = rc.Control(func(fd uintptr) {
+		okSupport = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, soReusePort, 1) == nil
+	})
+	return okSupport
+}
+
+func reuseportControl(network, address string, c syscall.RawConn) error {
+	var serr error
+	if err := c.Control(func(fd uintptr) {
+		serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, soReusePort, 1)
+	}); err != nil {
+		return err
+	}
+	return serr
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// statsResponseWriter counts bytes while keeping http.ResponseWriter
+// semantics (Flusher/Hijacker) intact for tunneling paths.
+type statsResponseWriter struct {
+	http.ResponseWriter
+	bytes atomic.Uint64
+}
+
+func (w *statsResponseWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes.Add(uint64(n))
+	return n, err
+}
+
+func (w *statsResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statsResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("hijacking unsupported")
+	}
+	return h.Hijack()
+}
+
+// httpProxyClient returns the shared *http.Client used for every proxied
+// request; transport connection pooling does the heavy lifting and the
+// client itself is cheap to share, so we build it once.
+func (p *httpProxy) client() *http.Client {
+	if p.clients != nil {
+		return p.clients
+	}
+	c := &http.Client{
+		Transport: p.transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+	p.clients = c
+	return c
+}
+
 // ============================================================
 // Shared transport: one pooled client for all upstream requests,
 // so keep-alive connections are reused across proxied requests
@@ -222,10 +407,10 @@ func newSharedTransport(cfg Config) *http.Transport {
 	t := &http.Transport{
 		Proxy: nil, // direct egress
 		DialContext: (&net.Dialer{
-			Timeout:         cfg.DialTimeout,
-			KeepAlive:       30 * time.Second,
-			FallbackDelay:   200 * time.Millisecond, // happy eyeballs: v4/v6 race
-			DualStack:       true,
+			Timeout:       cfg.DialTimeout,
+			KeepAlive:     30 * time.Second,
+			FallbackDelay: 200 * time.Millisecond, // happy eyeballs: v4/v6 race
+			DualStack:     true,
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          2048,
@@ -261,8 +446,8 @@ var fingerprints = []fingerprint{
 }
 
 type cookieEntry struct {
-	val        string
-	fetchedAt  time.Time
+	val       string
+	fetchedAt time.Time
 }
 
 type bypassEngine struct {
@@ -454,10 +639,11 @@ func isChallengeResponse(status int, body []byte) bool {
 // ============================================================
 
 type httpProxy struct {
-	engine   *bypassEngine
+	engine    *bypassEngine
 	transport *http.Transport
-	limiter  *connLimiter
-	cfg      Config
+	limiter   *connLimiter
+	cfg       Config
+	clients   *http.Client // built once, reused for all requests
 }
 
 func (p *httpProxy) handle(w http.ResponseWriter, r *http.Request, targetStr string, retry int) {
@@ -471,7 +657,7 @@ func (p *httpProxy) handle(w http.ResponseWriter, r *http.Request, targetStr str
 
 	var body io.Reader
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Body != nil {
-		body = r.Body
+		body = &countingReader{r: r.Body}
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetStr, body)
 	if err != nil {
@@ -484,16 +670,7 @@ func (p *httpProxy) handle(w http.ResponseWriter, r *http.Request, targetStr str
 	defer cancel()
 	req = req.WithContext(ctx)
 
-	client := &http.Client{
-		Transport: p.transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return http.ErrUseLastResponse
-			}
-			return nil
-		},
-	}
-	resp, err := client.Do(req)
+	resp, err := p.client().Do(req)
 	if err != nil {
 		http.Error(w, "Proxy Timeout", http.StatusGatewayTimeout)
 		return
@@ -529,7 +706,34 @@ func (p *httpProxy) handle(w http.ResponseWriter, r *http.Request, targetStr str
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	pooledCopyTo(w, &countingReader{r: resp.Body})
+}
+
+// countingReader/Writer feed the /metrics byte totals so the stats
+// endpoint reflects actual traffic, not just request counts.
+type countingReader struct {
+	r io.Reader
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	stats.bytesUp.Add(uint64(n))
+	return n, err
+}
+
+// pooledCopyTo streams a body with a recycled 32 KiB buffer to avoid a
+// per-response allocation (and per-chunk growth) under heavy traffic.
+var respBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+func pooledCopyTo(dst io.Writer, src io.Reader) {
+	bufp := respBufPool.Get().(*[]byte)
+	defer respBufPool.Put(bufp)
+	io.CopyBuffer(dst, src, *bufp)
 }
 
 // ============================================================
@@ -619,6 +823,7 @@ func handleHTTPSTunnel(w http.ResponseWriter, r *http.Request, limiter *connLimi
 	}
 	defer clientConn.Close()
 	tuneConn(clientConn)
+	stats.tunnels.Add(1)
 
 	host, port, _ := net.SplitHostPort(r.Host)
 	if port == "" {
@@ -650,10 +855,12 @@ func handleSocks5Conn(socket net.Conn, cfg Config) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			log.Printf("[SAFE] socks panic survived: %v", rec)
+			stats.errors.Add(1)
 		}
 	}()
 	defer socket.Close()
 	tuneConn(socket)
+	stats.socksReq.Add(1)
 
 	// Handshake deadline: a stalled client must not hold a slot forever.
 	_ = socket.SetDeadline(time.Now().Add(cfg.ReqTimeout))
@@ -679,51 +886,91 @@ func handleSocks5Conn(socket net.Conn, cfg Config) {
 	if _, err := io.ReadFull(socket, head); err != nil {
 		return
 	}
-	if head[0] != 0x05 || head[1] != 0x01 { // only CONNECT
+	if head[0] != 0x05 {
 		return
 	}
 	var host string
 	var port int
-	switch head[3] {
-	case 0x01: // IPv4
-		addr := make([]byte, 6)
-		if _, err := io.ReadFull(socket, addr); err != nil {
-			return
+	parseAddr := func(atyp byte, r io.Reader) (string, int, error) {
+		switch atyp {
+		case 0x01: // IPv4
+			addr := make([]byte, 6)
+			if _, err := io.ReadFull(r, addr); err != nil {
+				return "", 0, err
+			}
+			return net.IP(addr[:4]).String(), int(addr[4])<<8 | int(addr[5]), nil
+		case 0x03: // domain
+			lenBuf := make([]byte, 1)
+			if _, err := io.ReadFull(r, lenBuf); err != nil {
+				return "", 0, err
+			}
+			name := make([]byte, lenBuf[0])
+			if _, err := io.ReadFull(r, name); err != nil {
+				return "", 0, err
+			}
+			portBuf := make([]byte, 2)
+			if _, err := io.ReadFull(r, portBuf); err != nil {
+				return "", 0, err
+			}
+			return string(name), int(portBuf[0])<<8 | int(portBuf[1]), nil
+		case 0x04: // IPv6
+			addr := make([]byte, 18)
+			if _, err := io.ReadFull(r, addr); err != nil {
+				return "", 0, err
+			}
+			ip := net.IP(addr[:16])
+			return ip.String(), int(addr[16])<<8 | int(addr[17]), nil
 		}
-		host = net.IP(addr[:4]).String()
-		port = int(addr[4])<<8 | int(addr[5])
-	case 0x03: // domain
-		lenBuf := make([]byte, 1)
-		if _, err := io.ReadFull(socket, lenBuf); err != nil {
-			return
-		}
-		name := make([]byte, lenBuf[0])
-		if _, err := io.ReadFull(socket, name); err != nil {
-			return
-		}
-		portBuf := make([]byte, 2)
-		if _, err := io.ReadFull(socket, portBuf); err != nil {
-			return
-		}
-		host = string(name)
-		port = int(portBuf[0])<<8 | int(portBuf[1])
-	default:
-		return
+		return "", 0, fmt.Errorf("unsupported atyp %d", atyp)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.DialTimeout)
-	upstream, err := tcpConnect(ctx, host, fmt.Sprintf("%d", port))
-	cancel()
+	if head[1] != 0x01 && head[1] != 0x03 { // CONNECT or UDP ASSOCIATE only
+		replySocks(socket, 0x07) // command not supported
+		return
+	}
+	h, p, err := parseAddr(head[3], socket)
 	if err != nil {
-		socket.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		replySocks(socket, 0x01)
 		return
 	}
-	defer upstream.Close()
+	host, port = h, p
 
-	socket.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-	// Clear the handshake deadline: the tunnel itself is long-lived.
-	_ = socket.SetDeadline(time.Time{})
-	bridge(socket, upstream)
+	switch head[1] {
+	case 0x01: // CONNECT
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.DialTimeout)
+		upstream, err := tcpConnect(ctx, host, fmt.Sprintf("%d", port))
+		cancel()
+		if err != nil {
+			replySocks(socket, 0x05)
+			return
+		}
+		defer upstream.Close()
+
+		socket.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		// Clear the handshake deadline: the tunnel itself is long-lived.
+		_ = socket.SetDeadline(time.Time{})
+		bridge(socket, upstream)
+
+	case 0x03: // UDP ASSOCIATE
+		_ = socket.SetDeadline(time.Time{})
+		relay, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		if err != nil {
+			replySocks(socket, 0x01)
+			return
+		}
+		bound := relay.LocalAddr().(*net.UDPAddr)
+		// BND.ADDR: primary interface IP so clients can actually send
+		// datagrams to the relay (0.0.0.0 is not sendable).
+		bindIP := primaryIPv4()
+		reply := []byte{0x05, 0x00, 0x00, 0x01}
+		reply = append(reply, net.ParseIP(bindIP).To4()...)
+		reply = append(reply, byte(bound.Port>>8), byte(bound.Port))
+		if _, err := socket.Write(reply); err != nil {
+			relay.Close()
+			return
+		}
+		socks5UDPRelay(socket, relay, cfg)
+	}
 }
 
 // ============================================================
@@ -829,6 +1076,188 @@ func handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, targetStr str
 
 	// Pipe raw frames both ways.
 	bridge(clientConn, upstream)
+}
+
+// replySocks sends a reply code with null bound address.
+func replySocks(socket net.Conn, code byte) {
+	socket.Write([]byte{0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+}
+
+// primaryIPv4 returns the first non-loopback IPv4 on the host, used as
+// the UDP relay BND.ADDR so clients can actually send to it.
+func primaryIPv4() string {
+	ifaces, _ := net.Interfaces()
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil {
+				return ipnet.IP.String()
+			}
+		}
+	}
+	return "0.0.0.0"
+}
+
+// socks5UDPRelay implements UDP ASSOCIATE: the client sends datagrams to
+// the relay address with a 10-byte SOCKS5 UDP header (RSV, FRAG, ATYP,
+// DST.ADDR, DST.PORT); the relay forwards them to the target and sends
+// replies back with the same header. Per-target UDP sockets, idle sweep.
+func socks5UDPRelay(client net.Conn, relay *net.UDPConn, cfg Config) {
+	defer relay.Close()
+
+	type entry struct {
+		dst        *net.UDPAddr
+		conn       *net.UDPConn
+		clientAddr *net.UDPAddr // where replies go
+		last       time.Time
+	}
+	entries := make(map[string]*entry)
+	var mu sync.Mutex
+	done := make(chan struct{})
+	defer close(done)
+
+	cleanup := time.NewTicker(30 * time.Second)
+	defer cleanup.Stop()
+	go func() {
+		for {
+			select {
+			case <-cleanup.C:
+				mu.Lock()
+				now := time.Now()
+				for k, e := range entries {
+					if now.Sub(e.last) > 120*time.Second {
+						e.conn.Close()
+						delete(entries, k)
+					}
+				}
+				mu.Unlock()
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	buf := make([]byte, 65535+64)
+	debugUDP := os.Getenv("PROXY_DEBUG_UDP") != ""
+	for {
+		n, src, err := relay.ReadFromUDP(buf)
+		if debugUDP {
+			log.Printf("[UDP] relay got %d bytes from %v", n, src)
+		}
+		if err != nil {
+			select {
+			case <-done:
+				return
+			default:
+				// transient read error: retry a couple times then exit
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
+				return
+			}
+		}
+		// Parse SOCKS5 UDP header: RSV(2) FRAG(1) ATYP(1) DST.ADDR DST.PORT
+		if n < 10 {
+			continue
+		}
+		atyp := buf[3]
+		var dst *net.UDPAddr
+		var headerLen int
+		switch atyp {
+		case 0x01:
+			if n < 10 {
+				continue
+			}
+			dst = &net.UDPAddr{IP: net.IP(buf[4:8]), Port: int(buf[8])<<8 | int(buf[9])}
+			headerLen = 10
+		case 0x03:
+			l := int(buf[4])
+			if n < 5+l+2 {
+				continue
+			}
+			dst = &net.UDPAddr{IP: net.ParseIP(string(buf[5 : 5+l])), Port: int(buf[5+l])<<8 | int(buf[6+l])}
+			headerLen = 5 + l + 2
+		case 0x04:
+			if n < 22 {
+				continue
+			}
+			dst = &net.UDPAddr{IP: net.IP(buf[4:20]), Port: int(buf[20])<<8 | int(buf[21])}
+			headerLen = 22
+		default:
+			continue
+		}
+		if buf[2] != 0 { // FRAG != 0: fragmented, unsupported
+			continue
+		}
+		payload := buf[headerLen:n]
+
+		key := dst.String()
+		mu.Lock()
+		e := entries[key]
+		if e == nil {
+			c, err := net.DialUDP("udp", nil, dst)
+			if err != nil {
+				mu.Unlock()
+				continue
+			}
+			e = &entry{dst: dst, conn: c, clientAddr: src, last: time.Now()}
+			entries[key] = e
+			go func(e *entry) {
+				ebuf := make([]byte, 65535)
+				for {
+					m, _, err := e.conn.ReadFromUDP(ebuf)
+					if err != nil {
+						return
+					}
+					// Build reply header for e.dst, then payload,
+					// and send it back over the UDP relay socket to the
+					// client's address (TCP conn cannot carry UDP replies).
+					reply := make([]byte, 0, 22+len(ebuf))
+					reply = append(reply, 0, 0, 0, atypFor(e.dst))
+					reply = append(reply, e.dst.IP.To4()...)
+					reply = append(reply, byte(e.dst.Port>>8), byte(e.dst.Port))
+					reply = append(reply, ebuf[:m]...)
+					select {
+					case <-done:
+						return
+					default:
+					}
+					if _, err := relay.WriteToUDP(reply, e.clientAddr); err != nil {
+						return
+					}
+				}
+			}(e)
+		}
+		e.last = time.Now()
+		mu.Unlock()
+
+		if _, err := e.conn.Write(payload); err != nil {
+			if os.Getenv("PROXY_DEBUG_UDP") != "" {
+				log.Printf("[UDP] forward to %v failed: %v", dst, err)
+			}
+			// drop the entry so it is recreated next time
+			mu.Lock()
+			if cur, ok := entries[key]; ok && cur == e {
+				e.conn.Close()
+				delete(entries, key)
+			}
+			mu.Unlock()
+		}
+	}
+}
+
+// atypFor encodes an IPv4 UDP address for the reply header.
+func atypFor(dst *net.UDPAddr) byte {
+	if dst.IP.To4() != nil {
+		return 0x01
+	}
+	return 0x04
 }
 
 func wsAccept(key string) string {
