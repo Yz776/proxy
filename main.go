@@ -1215,13 +1215,11 @@ func socks5UDPRelay(client net.Conn, relay *net.UDPConn, cfg Config) {
 					if err != nil {
 						return
 					}
-					// Build reply header for e.dst, then payload,
-					// and send it back over the UDP relay socket to the
-					// client's address (TCP conn cannot carry UDP replies).
+					// Build reply header for e.dst (IPv4 or IPv6), then
+					// payload, and send it back over the UDP relay socket
+					// to the client's address (TCP cannot carry UDP replies).
 					reply := make([]byte, 0, 22+len(ebuf))
-					reply = append(reply, 0, 0, 0, atypFor(e.dst))
-					reply = append(reply, e.dst.IP.To4()...)
-					reply = append(reply, byte(e.dst.Port>>8), byte(e.dst.Port))
+					reply = append(reply, buildUDPHeader(e.dst, nil)...)
 					reply = append(reply, ebuf[:m]...)
 					select {
 					case <-done:
@@ -1252,12 +1250,20 @@ func socks5UDPRelay(client net.Conn, relay *net.UDPConn, cfg Config) {
 	}
 }
 
-// atypFor encodes an IPv4 UDP address for the reply header.
-func atypFor(dst *net.UDPAddr) byte {
+// buildUDPHeader builds the SOCKS5 UDP header for dst (IPv4/IPv6),
+// or just the address portion when payload is nil.
+func buildUDPHeader(dst *net.UDPAddr, payload []byte) []byte {
+	var hdr []byte
 	if dst.IP.To4() != nil {
-		return 0x01
+		hdr = append(hdr, 0, 0, 0, 0x01)
+		hdr = append(hdr, dst.IP.To4()...)
+		hdr = append(hdr, byte(dst.Port>>8), byte(dst.Port))
+	} else {
+		hdr = append(hdr, 0, 0, 0, 0x04)
+		hdr = append(hdr, dst.IP.To16()...)
+		hdr = append(hdr, byte(dst.Port>>8), byte(dst.Port))
 	}
-	return 0x04
+	return append(hdr, payload...)
 }
 
 func wsAccept(key string) string {
