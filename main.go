@@ -28,6 +28,10 @@ import (
 	"time"
 )
 
+// cookieTTL: how long a cached cookie jar is considered fresh. Preflight
+// refresh happens in the background so requests are never blocked by it.
+const cookieTTL = 60 * time.Second
+
 type Config struct {
 	HTTPPort    int
 	SocksPort   int
@@ -215,22 +219,25 @@ func (l *connLimiter) release() {
 // ============================================================
 
 func newSharedTransport(cfg Config) *http.Transport {
-	return &http.Transport{
+	t := &http.Transport{
 		Proxy: nil, // direct egress
 		DialContext: (&net.Dialer{
-			Timeout:   cfg.DialTimeout,
-			KeepAlive: 30 * time.Second,
+			Timeout:         cfg.DialTimeout,
+			KeepAlive:       30 * time.Second,
+			FallbackDelay:   200 * time.Millisecond, // happy eyeballs: v4/v6 race
+			DualStack:       true,
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          1024,
-		MaxIdleConnsPerHost:   128,
+		MaxIdleConns:          2048,
+		MaxIdleConnsPerHost:   256,
 		IdleConnTimeout:       cfg.IdleTimeout,
 		TLSHandshakeTimeout:   cfg.DialTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: cfg.ReqTimeout,
-		ReadBufferSize:        32 * 1024,
-		WriteBufferSize:       32 * 1024,
+		ReadBufferSize:        64 * 1024,
+		WriteBufferSize:       64 * 1024,
 	}
+	return t
 }
 
 // ============================================================
@@ -253,23 +260,27 @@ var fingerprints = []fingerprint{
 		sec: "null", plat: `"Windows"`, mobile: "?0"},
 }
 
+type cookieEntry struct {
+	val        string
+	fetchedAt  time.Time
+}
+
 type bypassEngine struct {
 	mu          sync.Mutex
-	cookieCache map[string]string
+	cookieCache map[string]*cookieEntry
 	inflight    map[string]*preflightCall // singleflight per hostname
 	sessionSeed string
 }
 
 type preflightCall struct {
 	done chan struct{}
-	val  string
 }
 
 func newBypassEngine() *bypassEngine {
 	seed := make([]byte, 8)
 	_, _ = rand.Read(seed)
 	e := &bypassEngine{
-		cookieCache: make(map[string]string),
+		cookieCache: make(map[string]*cookieEntry),
 		inflight:    make(map[string]*preflightCall),
 		sessionSeed: hex.EncodeToString(seed),
 	}
@@ -277,7 +288,7 @@ func newBypassEngine() *bypassEngine {
 		for {
 			time.Sleep(5 * time.Minute)
 			e.mu.Lock()
-			e.cookieCache = make(map[string]string)
+			e.cookieCache = make(map[string]*cookieEntry)
 			e.mu.Unlock()
 		}
 	}()
@@ -295,26 +306,34 @@ func (e *bypassEngine) flushCookies(host string) {
 	e.mu.Unlock()
 }
 
-// preflightCookies is singleflighted per hostname so a burst of requests
-// to the same site triggers one preflight, not N thundering-herd dials.
+// preflightCookies NEVER blocks the caller: it returns whatever cookie
+// jar is on hand (fresh or stale, possibly empty) and refreshes in the
+// background when the entry is missing or older than cookieTTL. This
+// removes a full upstream round-trip from the request hot path.
 func (e *bypassEngine) preflightCookies(target *url.URL, transport *http.Transport, cfg Config) string {
 	host := target.Hostname()
 
 	e.mu.Lock()
-	if c, ok := e.cookieCache[host]; ok {
+	entry, ok := e.cookieCache[host]
+	fresh := ok && time.Since(entry.fetchedAt) < cookieTTL
+	if fresh {
 		e.mu.Unlock()
-		return c
+		return entry.val
 	}
-	if call, ok := e.inflight[host]; ok {
-		// Another goroutine is already preflighting: wait for it.
-		e.mu.Unlock()
-		<-call.done
-		return call.val
+	if _, busy := e.inflight[host]; !busy {
+		call := &preflightCall{done: make(chan struct{})}
+		e.inflight[host] = call
+		go e.doPreflight(target.Hostname(), call, transport, cfg)
 	}
-	call := &preflightCall{done: make(chan struct{})}
-	e.inflight[host] = call
+	var stale string
+	if ok {
+		stale = entry.val
+	}
 	e.mu.Unlock()
+	return stale
+}
 
+func (e *bypassEngine) doPreflight(host string, call *preflightCall, transport *http.Transport, cfg Config) {
 	defer func() {
 		close(call.done)
 		e.mu.Lock()
@@ -322,6 +341,7 @@ func (e *bypassEngine) preflightCookies(target *url.URL, transport *http.Transpo
 		e.mu.Unlock()
 	}()
 
+	target := &url.URL{Scheme: "https", Host: host, Path: "/"}
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   cfg.ReqTimeout,
@@ -331,8 +351,7 @@ func (e *bypassEngine) preflightCookies(target *url.URL, transport *http.Transpo
 	}
 	req, err := http.NewRequest(http.MethodGet, target.String(), nil)
 	if err != nil {
-		call.val = ""
-		return ""
+		return
 	}
 	fp := pickFingerprint()
 	req.Header.Set("User-Agent", fp.ua)
@@ -346,8 +365,7 @@ func (e *bypassEngine) preflightCookies(target *url.URL, transport *http.Transpo
 
 	resp, err := client.Do(req)
 	if err != nil {
-		call.val = ""
-		return ""
+		return
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
@@ -358,10 +376,8 @@ func (e *bypassEngine) preflightCookies(target *url.URL, transport *http.Transpo
 	}
 	cookieStr := strings.Join(parts, "; ")
 	e.mu.Lock()
-	e.cookieCache[host] = cookieStr
+	e.cookieCache[host] = &cookieEntry{val: cookieStr, fetchedAt: time.Now()}
 	e.mu.Unlock()
-	call.val = cookieStr
-	return cookieStr
 }
 
 func pickFingerprint() fingerprint {
@@ -522,17 +538,49 @@ func (p *httpProxy) handle(w http.ResponseWriter, r *http.Request, targetStr str
 
 func tcpConnect(ctx context.Context, host, port string) (net.Conn, error) {
 	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	return d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return nil, err
+	}
+	tuneConn(c)
+	return c, nil
 }
 
-// bridge pipes two raw conns with buffered copies. When either side
-// finishes (EOF or error) both are closed so nothing leaks.
+// tuneConn applies low-latency knobs to a raw connection:
+// TCP_NODELAY (no Nagle batching delay), keepalive, big socket buffers.
+func tuneConn(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		tc.SetNoDelay(true) // critical for latency: disable Nagle
+		tc.SetKeepAlive(true)
+		tc.SetKeepAlivePeriod(30 * time.Second)
+		tc.SetReadBuffer(64 * 1024)
+		tc.SetWriteBuffer(64 * 1024)
+	}
+}
+
+// copyBufPool recycles 64 KiB copy buffers so heavy tunnel traffic does
+// not allocate a fresh buffer per connection.
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
+func pooledCopy(dst io.Writer, src io.Reader) {
+	bufp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufp)
+	io.CopyBuffer(dst, src, *bufp)
+}
+
+// bridge pipes two raw conns with pooled buffered copies. When either
+// side finishes (EOF or error) both are closed so nothing leaks.
 func bridge(client, upstream net.Conn) {
 	defer client.Close()
 	defer upstream.Close()
 	done := make(chan struct{}, 2)
 	go func() {
-		io.Copy(upstream, client)
+		pooledCopy(upstream, client)
 		// Half-close: tell upstream the client is done writing.
 		if tc, ok := upstream.(*net.TCPConn); ok {
 			tc.CloseWrite()
@@ -540,7 +588,7 @@ func bridge(client, upstream net.Conn) {
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(client, upstream)
+		pooledCopy(client, upstream)
 		if tc, ok := client.(*net.TCPConn); ok {
 			tc.CloseWrite()
 		}
@@ -570,10 +618,7 @@ func handleHTTPSTunnel(w http.ResponseWriter, r *http.Request, limiter *connLimi
 		return
 	}
 	defer clientConn.Close()
-	if tc, ok := clientConn.(*net.TCPConn); ok {
-		tc.SetKeepAlive(true)
-		tc.SetKeepAlivePeriod(30 * time.Second)
-	}
+	tuneConn(clientConn)
 
 	host, port, _ := net.SplitHostPort(r.Host)
 	if port == "" {
@@ -608,11 +653,7 @@ func handleSocks5Conn(socket net.Conn, cfg Config) {
 		}
 	}()
 	defer socket.Close()
-
-	if tc, ok := socket.(*net.TCPConn); ok {
-		tc.SetKeepAlive(true)
-		tc.SetKeepAlivePeriod(30 * time.Second)
-	}
+	tuneConn(socket)
 
 	// Handshake deadline: a stalled client must not hold a slot forever.
 	_ = socket.SetDeadline(time.Now().Add(cfg.ReqTimeout))
@@ -730,10 +771,7 @@ func handleWebSocketTunnel(w http.ResponseWriter, r *http.Request, targetStr str
 		http.Error(w, "Upstream WS Error", http.StatusBadGateway)
 		return
 	}
-	if tc, ok := upstream.(*net.TCPConn); ok {
-		tc.SetKeepAlive(true)
-		tc.SetKeepAlivePeriod(30 * time.Second)
-	}
+	tuneConn(upstream)
 
 	path := target.RequestURI()
 	reqStr := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
