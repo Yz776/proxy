@@ -74,7 +74,7 @@ func loadConfig() Config {
 		host = "0.0.0.0"
 	}
 	cfg := Config{
-		HTTPPort:    envInt("PROXY_HTTP_PORT", 11560),
+		HTTPPort:    envInt("PROXY_HTTP_PORT", 28703),
 		SocksPort:   envInt("PROXY_SOCKS_PORT", 1080),
 		Host:        host,
 		MaxConns:    envInt("PROXY_MAX_CONNS", 8192),
