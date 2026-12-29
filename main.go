@@ -121,6 +121,14 @@ func (s *metrics) snapshot() string {
 		s.bytesUp.Load(), s.bytesDn.Load(), s.errors.Load())
 }
 
+// runtimeStats adds goroutines + heap stats to the /metrics payload.
+func runtimeStats() string {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return fmt.Sprintf("proxy_goroutines %d\nproxy_heap_alloc_mb %d\nproxy_heap_sys_mb %d\nproxy_gc_cycles %d\n",
+		runtime.NumGoroutine(), m.Alloc/1024/1024, m.Sys/1024/1024, m.NumGC)
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags)
 	cfg := loadConfig()
@@ -142,6 +150,7 @@ func main() {
 		if r.URL.Path == "/metrics" {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			fmt.Fprint(w, stats.snapshot())
+			fmt.Fprint(w, runtimeStats())
 			return
 		}
 		stats.httpReq.Add(1)
@@ -1109,8 +1118,6 @@ func primaryIPv4() string {
 // DST.ADDR, DST.PORT); the relay forwards them to the target and sends
 // replies back with the same header. Per-target UDP sockets, idle sweep.
 func socks5UDPRelay(client net.Conn, relay *net.UDPConn, cfg Config) {
-	defer relay.Close()
-
 	type entry struct {
 		dst        *net.UDPAddr
 		conn       *net.UDPConn
@@ -1122,14 +1129,51 @@ func socks5UDPRelay(client net.Conn, relay *net.UDPConn, cfg Config) {
 	done := make(chan struct{})
 	defer close(done)
 
-	cleanup := time.NewTicker(30 * time.Second)
+	// Lifecycle: the relay lives as long as the client uses it. Closing the
+	// TCP control conn does NOT kill it immediately (clients may close the
+	// control conn but keep sending UDP), so we tear down only when: the
+	// TCP conn is closed and no UDP traffic for 5s, no UDP traffic for
+	// 5 minutes, or the session exceeds 30 minutes. This bounds leaks
+	// without breaking the "close control, keep using UDP" pattern.
+	var tcpClosed atomic.Bool
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	sessionStart := time.Now()
+	go func() {
+		buf := make([]byte, 1)
+		for {
+			if _, err := client.Read(buf); err != nil {
+				tcpClosed.Store(true)
+				return
+			}
+		}
+	}()
+
+	stop := make(chan struct{})
+	defer func() {
+		mu.Lock()
+		for _, e := range entries {
+			e.conn.Close()
+		}
+		mu.Unlock()
+		relay.Close()
+	}()
+
+	cleanup := time.NewTicker(1 * time.Second)
 	defer cleanup.Stop()
 	go func() {
 		for {
 			select {
 			case <-cleanup.C:
-				mu.Lock()
 				now := time.Now()
+				lastA := time.Unix(0, lastActivity.Load())
+				if now.Sub(sessionStart) > 30*time.Minute ||
+					(tcpClosed.Load() && now.Sub(lastA) > 5*time.Second) ||
+					now.Sub(lastA) > 5*time.Minute {
+					close(stop)
+					return
+				}
+				mu.Lock()
 				for k, e := range entries {
 					if now.Sub(e.last) > 120*time.Second {
 						e.conn.Close()
@@ -1146,21 +1190,39 @@ func socks5UDPRelay(client net.Conn, relay *net.UDPConn, cfg Config) {
 	buf := make([]byte, 65535+64)
 	debugUDP := os.Getenv("PROXY_DEBUG_UDP") != ""
 	for {
-		n, src, err := relay.ReadFromUDP(buf)
-		if debugUDP {
-			log.Printf("[UDP] relay got %d bytes from %v", n, src)
+		select {
+		case <-done:
+			return
+		case <-stop:
+			return
+		default:
 		}
+		// Bounded read so the stop/lifecycle checks run periodically.
+		_ = relay.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, src, err := relay.ReadFromUDP(buf)
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				select {
+				case <-done:
+					return
+				case <-stop:
+					return
+				default:
+					continue
+				}
+			}
 			select {
 			case <-done:
 				return
+			case <-stop:
+				return
 			default:
-				// transient read error: retry a couple times then exit
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					continue
-				}
 				return
 			}
+		}
+		lastActivity.Store(time.Now().UnixNano())
+		if debugUDP {
+			log.Printf("[UDP] relay got %d bytes from %v", n, src)
 		}
 		// Parse SOCKS5 UDP header: RSV(2) FRAG(1) ATYP(1) DST.ADDR DST.PORT
 		if n < 10 {
@@ -1224,6 +1286,8 @@ func socks5UDPRelay(client net.Conn, relay *net.UDPConn, cfg Config) {
 					select {
 					case <-done:
 						return
+					case <-stop:
+						return
 					default:
 					}
 					if _, err := relay.WriteToUDP(reply, e.clientAddr); err != nil {
@@ -1236,7 +1300,7 @@ func socks5UDPRelay(client net.Conn, relay *net.UDPConn, cfg Config) {
 		mu.Unlock()
 
 		if _, err := e.conn.Write(payload); err != nil {
-			if os.Getenv("PROXY_DEBUG_UDP") != "" {
+			if debugUDP {
 				log.Printf("[UDP] forward to %v failed: %v", dst, err)
 			}
 			// drop the entry so it is recreated next time
